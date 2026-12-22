@@ -2,6 +2,9 @@
 
 // Docker镜像仓库主机地址
 const DEFAULT_HUB_HOST = 'registry-1.docker.io';
+// Docker Hub 未登录拉取按出口 IP 计额，Cloudflare 共享出口的额度常被耗尽并回 429；
+// 此时切到 Google 的 Docker Hub 镜像兜底（匿名、公开镜像），私有镜像兜底失败时仍返回原始 429
+const DOCKER_HUB_FALLBACK_HOST = 'mirror.gcr.io';
 // Docker认证服务器地址
 const auth_url = 'https://auth.docker.io';
 
@@ -596,10 +599,47 @@ export default {
 					}
 				}
 				let original_response = await fetch(new Request(url, request), parameter);
+				// Docker Hub 回 429（共享出口未登录额度耗尽）时切兜底镜像重试一次；
+				// 不带 Authorization，避免把 Docker Hub 的 token 发给兜底上游
+				let usedFallback = false;
+				if (hub_host === DEFAULT_HUB_HOST && original_response.status === 429 &&
+					(request.method === 'GET' || request.method === 'HEAD')) {
+					try {
+						const fallbackUrl = new URL(url);
+						fallbackUrl.hostname = DOCKER_HUB_FALLBACK_HOST;
+						fallbackUrl.search = '';
+						const fallbackHeaders = {
+							'Accept': getReqHeader("Accept") || '*/*',
+							'Cache-Control': 'max-age=0',
+						};
+						for (const name of ['User-Agent', 'Accept-Language', 'Range']) {
+							if (request.headers.has(name)) {
+								fallbackHeaders[name] = getReqHeader(name);
+							}
+						}
+						const fallback_response = await fetch(fallbackUrl.toString(), {
+							method: request.method,
+							headers: fallbackHeaders,
+							redirect: 'manual',
+						});
+						if (fallback_response.ok || fallback_response.status === 206 ||
+							(fallback_response.status >= 300 && fallback_response.status < 400 &&
+								fallback_response.headers.get("Location"))) {
+							if (original_response.body) await original_response.body.cancel().catch(() => {});
+							original_response = fallback_response;
+							usedFallback = true;
+						} else if (fallback_response.body) {
+							await fallback_response.body.cancel().catch(() => {});
+						}
+					} catch (e) {
+						console.error(`Docker Hub 429 兜底 ${DOCKER_HUB_FALLBACK_HOST} 失败: ${e}`);
+					}
+				}
 				let original_response_clone = original_response.clone();
 				let original_text = original_response_clone.body;
 				let response_headers = original_response.headers;
 				let new_response_headers = new Headers(response_headers);
+				if (usedFallback) new_response_headers.set('X-Docker-Mirror-Fallback', DOCKER_HUB_FALLBACK_HOST);
 				let status = original_response.status;
 				if (new_response_headers.get("Www-Authenticate")) {
 					let auth = new_response_headers.get("Www-Authenticate");
